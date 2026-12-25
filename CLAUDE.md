@@ -71,12 +71,15 @@ were **mutation-checked**: inverting the freshness comparison fails three of the
 age term fails one. A cache test never seen to fail is not evidence of a cache.
 
 "Enforced" holds beyond one caller and a healthy service. `ResponseCache.FetchAsync` is the one path
-to the network for the CelesTrak, IERS (Earth orientation and leap seconds), Space-Track and Horizons clients: overlapping callers for a
+to the network for the CelesTrak, IERS (Earth orientation and leap seconds), Space-Track, Horizons and CDDIS clients: overlapping callers for a
 key share one request, a failed request is throttled (the whole window when a stale copy exists,
 `FailureBackoff` when nothing does), a stamp from the future is stale, the window cannot be set
 below `MinimumAllowedAge` (1 h), writes are temp-file-and-rename, and a cache that cannot be written
 keeps the response in memory rather than failing the call. Every result is a `Fetched<T>` carrying
-`FetchedAt` and `IsStale`, so a stale fallback can be shown as one. The IERS client also refuses a
+`FetchedAt` and `IsStale`, so a stale fallback can be shown as one. CDDIS's versioned orbit files never change, so they go
+through `FetchImmutableAsync`, which serves a cached copy at any age and otherwise keeps every guarantee above; its week
+listings go through `FetchAsync`, and `IlrsOrbit.ListingIsStale` carries the flag. CDDIS throttles only an unreachable
+archive: a missing or refused token, an unpublished week or an unparseable body is asked again at once (#185). The IERS client also refuses a
 download that ends earlier than the copy it would replace, because a truncated CSV still parses;
 the leap-second client likewise refuses a table whose last entry is earlier than the cached copy's
 or `LeapSeconds.BuiltIn`'s, because a file cut at a line boundary keeps its header and still parses.

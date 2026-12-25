@@ -295,6 +295,84 @@ public sealed class CddisClientTests
 		Assert.AreEqual(0, archive.ListingRequests + archive.FileRequests);
 	}
 
+	[TestMethod]
+	public async Task AnUnreachableArchiveIsAskedOnceAndThenLeftAloneWhileTheStaleWeekIsServed()
+	{
+		// #185: the listing used to be asked for on every call while the archive was down. Through
+		// the cache's one path to the network, a failure is throttled for the whole window when a
+		// stale copy exists, and the stale copy is reported as one.
+		ArchiveHandler archive = new();
+		FakeClock clock = new(Start);
+		CddisClient client = ClientOver(archive, clock, new FixedToken(Token));
+
+		IlrsOrbit fresh = await client.GetOrbitAsync("lageos1", Day, "ilrsb").ConfigureAwait(false);
+		Assert.IsFalse(fresh.ListingIsStale);
+
+		archive.FailWith = new HttpRequestException("No route to host.");
+		clock.Advance(Window + TimeSpan.FromHours(1));
+
+		for (int call = 0; call < 5; call++)
+		{
+			IlrsOrbit stale = await client.GetOrbitAsync("lageos1", Day, "ilrsb").ConfigureAwait(false);
+
+			Assert.AreEqual(31, stale.Orbit.Epochs.Count);
+			Assert.IsTrue(stale.ListingIsStale, "A listing served because the archive could not be asked is stale.");
+			clock.Advance(TimeSpan.FromSeconds(10));
+		}
+
+		Assert.AreEqual(2, archive.ListingRequests, "One listing request online, then one while unreachable.");
+		Assert.AreEqual(1, archive.FileRequests);
+	}
+
+	[TestMethod]
+	public async Task AnUnreachableArchiveWithNothingCachedIsNotAskedAgainDuringTheBackOff()
+	{
+		ArchiveHandler archive = new() { FailWith = new HttpRequestException("No route to host.") };
+		FakeClock clock = new(Start);
+		CddisClient client = ClientOver(archive, clock, new FixedToken(Token));
+
+		for (int call = 0; call < 3; call++)
+		{
+			await Assert.ThrowsExactlyAsync<CddisException>(() => client.GetOrbitAsync("lageos1", Day, "ilrsb")).ConfigureAwait(false);
+			clock.Advance(TimeSpan.FromSeconds(10));
+		}
+
+		Assert.AreEqual(1, archive.ListingRequests);
+
+		archive.FailWith = null;
+		clock.Advance(ResponseCache.FailureBackoff);
+
+		IlrsOrbit orbit = await client.GetOrbitAsync("lageos1", Day, "ilrsb").ConfigureAwait(false);
+
+		Assert.AreEqual(31, orbit.Orbit.Epochs.Count);
+		Assert.AreEqual(2, archive.ListingRequests);
+	}
+
+	[TestMethod]
+	public async Task AnUnwritableCacheStillReturnsTheOrbitAndKeepsItInMemory()
+	{
+		// #185: the listing and the file downloaded, then the write to the cache threw a raw
+		// DirectoryNotFoundException out of GetOrbitAsync, which LageosGate does not expect.
+		string blocker = Path.Join(root, "blocker");
+		await File.WriteAllTextAsync(blocker, "a file where the cache's parent directory should be").ConfigureAwait(false);
+
+		ArchiveHandler archive = new();
+		HttpClient http = new(archive, disposeHandler: false);
+		owned.Add(http);
+		owned.Add(archive);
+		ResponseCache cache = new(Path.Join(blocker, "cache"), Window, new FakeClock(Start));
+		CddisClient client = new(http, cache, new FixedToken(Token));
+
+		IlrsOrbit first = await client.GetOrbitAsync("lageos1", Day, "ilrsb").ConfigureAwait(false);
+		IlrsOrbit second = await client.GetOrbitAsync("lageos1", Day, "ilrsb").ConfigureAwait(false);
+
+		Assert.AreEqual(31, first.Orbit.Epochs.Count);
+		Assert.AreEqual(31, second.Orbit.Epochs.Count);
+		Assert.IsNotNull(cache.LastWriteFailure);
+		Assert.AreEqual(1, archive.ListingRequests, "The listing is held in memory, not downloaded again.");
+		Assert.AreEqual(1, archive.FileRequests, "The file is held in memory, not downloaded again.");
+	}
+
 	private static TimeSpan Window => TimeSpan.FromHours(12);
 
 	private static byte[] Gzip(string text)
