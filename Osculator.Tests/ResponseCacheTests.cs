@@ -4,6 +4,7 @@ namespace ktsu.Osculator.Tests;
 
 using System;
 using System.IO;
+using System.Threading.Tasks;
 using ktsu.Osculator.Data.CelesTrak;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using FakeClock = ktsu.Osculator.Tests.CelesTrakClientTests.FakeClock;
@@ -36,6 +37,48 @@ public sealed class ResponseCacheTests
 		// that is documented as having none.
 		Assert.ThrowsExactly<ArgumentOutOfRangeException>(
 			() => new ResponseCache(root, TimeSpan.FromMinutes(minutes), TimeProvider.System));
+	}
+
+	[TestMethod]
+	public async Task AnImmutableEntryIsServedAtAnyAgeWithoutAskingTheSource()
+	{
+		FakeClock clock = new(new DateTimeOffset(2026, 9, 24, 0, 0, 0, TimeSpan.Zero));
+		ResponseCache cache = new(root, TimeSpan.FromHours(4), clock);
+		int downloads = 0;
+
+		Task<string> Download(string value)
+		{
+			downloads++;
+			return Task.FromResult(value);
+		}
+
+		Fetched<string> first = await cache.FetchImmutableAsync(Key, (_, _) => Download("v1"), _ => true).ConfigureAwait(false);
+		clock.Advance(TimeSpan.FromDays(365));
+		Fetched<string> second = await cache.FetchImmutableAsync(Key, (_, _) => Download("v2"), _ => true).ConfigureAwait(false);
+
+		Assert.AreEqual("v1", first.Value);
+		Assert.AreEqual("v1", second.Value);
+		Assert.IsFalse(second.IsStale, "An immutable body is never stale.");
+		Assert.AreEqual(1, downloads);
+	}
+
+	[TestMethod]
+	public async Task AnImmutableFetchThatFailsIsThrottledLikeAnyOther()
+	{
+		FakeClock clock = new(new DateTimeOffset(2026, 9, 24, 0, 0, 0, TimeSpan.Zero));
+		ResponseCache cache = new(root, TimeSpan.FromHours(4), clock);
+		int downloads = 0;
+
+		Task<string> Unreachable(string? cached, System.Threading.CancellationToken token)
+		{
+			downloads++;
+			throw new System.Net.Http.HttpRequestException("No route to host.");
+		}
+
+		await Assert.ThrowsExactlyAsync<ResponseUnavailableException>(() => cache.FetchImmutableAsync(Key, Unreachable, _ => true)).ConfigureAwait(false);
+		await Assert.ThrowsExactlyAsync<ResponseUnavailableException>(() => cache.FetchImmutableAsync(Key, Unreachable, _ => true)).ConfigureAwait(false);
+
+		Assert.AreEqual(1, downloads);
 	}
 
 	[TestMethod]

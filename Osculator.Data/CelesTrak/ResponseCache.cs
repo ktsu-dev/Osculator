@@ -184,6 +184,59 @@ public sealed class ResponseCache
 	}
 
 	/// <summary>
+	/// Returns the cached body at any age, and otherwise asks the source — at most once at a time
+	/// per key, and not again soon after a failure. For a response that never changes once it is
+	/// published, such as a file whose name carries its version.
+	/// </summary>
+	/// <param name="key">The cache key.</param>
+	/// <param name="download">
+	/// Asks the source. It is given null, since nothing is cached when it is called. It returns the
+	/// body to cache, already validated, or throws.
+	/// </param>
+	/// <param name="isUnavailable">
+	/// Whether an exception from <paramref name="download"/> means the source could not answer, so
+	/// the attempt is throttled. Any other exception reaches the caller unchanged, and is neither
+	/// cached nor throttled.
+	/// </param>
+	/// <param name="cancellationToken">
+	/// Cancels this caller's wait. It does not cancel a request other callers are sharing.
+	/// </param>
+	/// <returns>The body, with when it was fetched. An immutable body is never stale.</returns>
+	/// <remarks>
+	/// The same single path to the network as <see cref="FetchAsync"/>, with the same guarantees:
+	/// overlapping callers share one request, a failure is throttled for <see cref="FailureBackoff"/>,
+	/// and a cache that cannot be written keeps the body in memory rather than failing the call. Only
+	/// the freshness rule differs: a cached copy is used whatever its age.
+	/// </remarks>
+	/// <exception cref="OperationCanceledException">The caller cancelled.</exception>
+	/// <exception cref="ResponseUnavailableException">
+	/// The source could not answer, or was not asked because it failed recently, and nothing is cached.
+	/// </exception>
+	public async Task<Fetched<string>> FetchImmutableAsync(
+		string key,
+		Func<string?, CancellationToken, Task<string>> download,
+		Func<Exception, bool> isUnavailable,
+		CancellationToken cancellationToken = default)
+	{
+		Ensure.NotNull(key);
+		Ensure.NotNull(download);
+		Ensure.NotNull(isUnavailable);
+
+		cancellationToken.ThrowIfCancellationRequested();
+
+		Entry? current = Current(key);
+
+		if (current is not null)
+		{
+			return new Fetched<string>(current.Body, current.FetchedAt, IsStale: false);
+		}
+
+		// Nothing is cached, so the shared request either downloads it or, backing off, refuses: it
+		// never serves a stale copy, because there is none.
+		return await Join(key, download, isUnavailable).WaitAsync(cancellationToken).ConfigureAwait(false);
+	}
+
+	/// <summary>
 	/// Reads a cached response, but only if it is younger than <see cref="MinimumAge"/>.
 	/// </summary>
 	/// <param name="key">The cache key.</param>

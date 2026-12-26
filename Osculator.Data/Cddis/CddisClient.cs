@@ -35,11 +35,20 @@ using ktsu.Osculator.Data.Sp3;
 /// <para>
 /// Two kinds of thing are fetched, and they are cached differently because they age differently.
 /// A week's <em>directory listing</em> can change — a centre reissues a week as a new version — so it
-/// goes through <see cref="ResponseCache.Read"/> and is asked for again only after the cache's
-/// minimum age. An <em>orbit file</em>, named with its version, never changes once published, so a
-/// cached copy is used at any age and the archive is never asked for the same file twice. A failed
-/// listing request falls back to the last listing at any age, so the offline path reaches the
-/// cached file.
+/// goes through <see cref="ResponseCache.FetchAsync"/> and is asked for again only after the cache's
+/// minimum age. An <em>orbit file</em>, named with its version, never changes once published, so it
+/// goes through <see cref="ResponseCache.FetchImmutableAsync"/>: a cached copy is used at any age and
+/// the archive is never asked for the same file twice. Both are the cache's one path to the network,
+/// so overlapping callers share a request, an unreachable archive is not asked again until the
+/// back-off has passed, and a cache that cannot be written keeps what was downloaded in memory
+/// rather than failing the call.
+/// </para>
+/// <para>
+/// A failed listing request falls back to the last listing at any age, so the offline path reaches
+/// the cached file, and <see cref="IlrsOrbit.ListingIsStale"/> says so: a week may have been reissued
+/// since. An unreachable archive is throttled. A refusal is not — no token, a refused token, a week
+/// not yet published, a body that does not parse — because each is fixed by the user or by the
+/// archive and should be asked again as soon as they have; it still falls back to a cached listing.
 /// </para>
 /// <para>
 /// A refused token does not look like a refused request. Without a valid token CDDIS answers with a
@@ -107,14 +116,14 @@ public sealed partial class CddisClient(HttpClient http, ResponseCache cache, IE
 
 		try
 		{
-			string listing = await GetListingAsync(satellite, weekEnd, cancellationToken).ConfigureAwait(false);
+			Fetched<string> listing = await GetListingAsync(satellite, weekEnd, cancellationToken).ConfigureAwait(false);
 
-			IlrsOrbitFile file = IlrsOrbitFile.Latest(listing, centre, satellite, weekEnd)
+			IlrsOrbitFile file = IlrsOrbitFile.Latest(listing.Value, centre, satellite, weekEnd)
 				?? throw new CddisException(
 					$"The {satellite} directory for the week ending {weekEnd:yyyy-MM-dd} has no readable {centre} orbit. "
 					+ "Older weeks are compressed with Unix compress (.Z), which is not supported.");
 
-			return new IlrsOrbit(file, await GetFileAsync(file, cancellationToken).ConfigureAwait(false));
+			return new IlrsOrbit(file, await GetFileAsync(file, cancellationToken).ConfigureAwait(false), listing.IsStale);
 		}
 		finally
 		{
@@ -122,71 +131,72 @@ public sealed partial class CddisClient(HttpClient http, ResponseCache cache, IE
 		}
 	}
 
-	private async Task<string> GetListingAsync(string satellite, DateOnly weekEnd, CancellationToken cancellationToken)
+	private async Task<Fetched<string>> GetListingAsync(string satellite, DateOnly weekEnd, CancellationToken cancellationToken)
 	{
 		string key = $"{CacheKeyPrefix}{satellite}/{weekEnd.ToString("yyMMdd", CultureInfo.InvariantCulture)}/listing";
-
-		string? fresh = Cache.Read(key);
-
-		if (fresh is not null)
-		{
-			return fresh;
-		}
-
 		Uri address = new(IlrsOrbitFile.DirectoryAddress(satellite, weekEnd), ListSuffix);
 
 		try
 		{
-			byte[] body = await RequestAsync(address, cancellationToken).ConfigureAwait(false);
+			return await Cache.FetchAsync(key, DownloadAsync, IsUnavailable, cancellationToken).ConfigureAwait(false);
+		}
+		catch (ResponseUnavailableException unavailable)
+		{
+			throw Explain(unavailable.InnerException ?? unavailable, address);
+		}
+		catch (Exception refusal) when (IsRefusal(refusal))
+		{
+			// Refused rather than unreachable: a listing of any age still leads to a file that may be
+			// on disk, and is reported as stale. Not throttled, so a fixed token is used at once.
+			string? stale = Cache.ReadAtAnyAge(key);
+
+			return stale is not null
+				? new Fetched<string>(stale, Cache.FetchedAt(key) ?? DateTimeOffset.MinValue, IsStale: true)
+				: throw Explain(refusal, address);
+		}
+
+		async Task<string> DownloadAsync(string? cached, CancellationToken token)
+		{
+			byte[] body = await RequestAsync(address, token).ConfigureAwait(false);
 			string listing = Encoding.UTF8.GetString(body);
 
 			// Validated before it is written, for the same reason a body is parsed before it is cached
 			// anywhere else here: a page that names no orbit file is not a listing, and caching it
 			// would hide the week for the whole refetch window.
-			if (!IlrsOrbitFile.Parse(listing).Any())
-			{
-				throw new FormatException($"The listing of {address} names no orbit file.");
-			}
-
-			Cache.Write(key, listing);
-			return listing;
-		}
-		catch (Exception failure) when (IsFallbackable(failure, cancellationToken))
-		{
-			// Offline, or refused: a listing of any age still leads to a file that may be on disk.
-			string? stale = Cache.ReadAtAnyAge(key);
-
-			return stale ?? throw Explain(failure, address);
+			return IlrsOrbitFile.Parse(listing).Any()
+				? listing
+				: throw new FormatException($"The listing of {address} names no orbit file.");
 		}
 	}
 
 	private async Task<Sp3File> GetFileAsync(IlrsOrbitFile file, CancellationToken cancellationToken)
 	{
-		string key = CacheKeyPrefix + file.Name;
-
 		// A versioned file is immutable, so a cached copy is good at any age.
-		string? cached = Cache.ReadAtAnyAge(key);
-
-		if (cached is not null)
-		{
-			return Sp3Parser.Parse(cached);
-		}
+		string key = CacheKeyPrefix + file.Name;
 
 		try
 		{
-			byte[] body = await RequestAsync(file.Address, cancellationToken).ConfigureAwait(false);
+			Fetched<string> text = await Cache.FetchImmutableAsync(key, DownloadAsync, IsUnavailable, cancellationToken).ConfigureAwait(false);
+			return Sp3Parser.Parse(text.Value);
+		}
+		catch (ResponseUnavailableException unavailable)
+		{
+			throw Explain(unavailable.InnerException ?? unavailable, file.Address);
+		}
+		catch (Exception refusal) when (IsRefusal(refusal))
+		{
+			throw Explain(refusal, file.Address);
+		}
+
+		async Task<string> DownloadAsync(string? cached, CancellationToken token)
+		{
+			byte[] body = await RequestAsync(file.Address, token).ConfigureAwait(false);
 			string text = file.IsGzip ? Gunzip(body) : Encoding.ASCII.GetString(body);
 
 			// Parsed before it is written, so a truncated download or a login page never lands in the
 			// cache under a name that says it is a finished, immutable file.
-			Sp3File orbit = Sp3Parser.Parse(text);
-
-			Cache.Write(key, text);
-			return orbit;
-		}
-		catch (Exception failure) when (IsFallbackable(failure, cancellationToken))
-		{
-			throw Explain(failure, file.Address);
+			_ = Sp3Parser.Parse(text);
+			return text;
 		}
 	}
 
@@ -250,9 +260,21 @@ public sealed partial class CddisClient(HttpClient http, ResponseCache cache, IE
 		return reader.ReadToEnd();
 	}
 
-	private static bool IsFallbackable(Exception failure, CancellationToken cancellationToken) =>
-		failure is HttpRequestException or FormatException or InvalidDataException or CddisException
-		|| (failure is TaskCanceledException && !cancellationToken.IsCancellationRequested);
+	/// <summary>Whether the archive could not be reached, so the attempt is throttled.</summary>
+	/// <param name="failure">What the download threw.</param>
+	/// <returns>True for a transport failure, an error status, or a transport timeout.</returns>
+	/// <remarks>
+	/// The download is never given the caller's token — the cache shares it between callers — so a
+	/// cancellation inside it is always the transport's own timeout.
+	/// </remarks>
+	private static bool IsUnavailable(Exception failure) =>
+		failure is HttpRequestException or TaskCanceledException;
+
+	/// <summary>Whether the archive answered, or would have been asked, but the answer cannot be used.</summary>
+	/// <param name="failure">What the download threw.</param>
+	/// <returns>True for no token, a refused token, a missing week, or a body that does not parse.</returns>
+	private static bool IsRefusal(Exception failure) =>
+		failure is CddisException or FormatException or InvalidDataException;
 
 	private static CddisException Explain(Exception failure, Uri address) =>
 		failure as CddisException
@@ -267,4 +289,8 @@ public sealed partial class CddisClient(HttpClient http, ResponseCache cache, IE
 /// </summary>
 /// <param name="Source">The file, including the version that was the newest when the week was listed.</param>
 /// <param name="Orbit">Its contents.</param>
-public sealed record IlrsOrbit(IlrsOrbitFile Source, Sp3File Orbit);
+/// <param name="ListingIsStale">
+/// Whether the week's listing was a cached copy served because the archive could not be asked or
+/// refused, so a newer version of the week may have been published since.
+/// </param>
+public sealed record IlrsOrbit(IlrsOrbitFile Source, Sp3File Orbit, bool ListingIsStale = false);
