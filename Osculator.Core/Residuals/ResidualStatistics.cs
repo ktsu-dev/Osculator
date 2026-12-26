@@ -130,7 +130,13 @@ public sealed class ResidualStatistics<T>(IStorageMath<T> math)
 		T scaled = fraction * T.CreateChecked(Count);
 		int rank = int.CreateTruncating(scaled);
 
-		if (T.CreateChecked(rank) < scaled)
+		// A whole-percent fraction is not exact in a binary type: 0.07 × 100 is 7.000000000000001 in
+		// double, whose ceiling is 8, where decimal and PreciseNumber hold 7 exactly. A product within
+		// a few units of round-off of a whole rank is that rank, so every type picks the same sample
+		// (#133); changing the sample would be counted as arithmetic error when the types are compared.
+		T tolerance = T.CreateChecked(4) * UnitRoundOff * scaled;
+
+		if (scaled - T.CreateChecked(rank) > tolerance)
 		{
 			rank++;
 		}
@@ -144,6 +150,26 @@ public sealed class ResidualStatistics<T>(IStorageMath<T> math)
 	/// <returns>The maximum.</returns>
 	/// <exception cref="InvalidOperationException">No residual has been added.</exception>
 	public T Maximum() => Percentile(T.One);
+
+	/// <summary>
+	/// Gets the storage type's unit round-off: the largest power of two whose sum with one is still
+	/// one, found by halving. Types that hold more than 64 bits of fraction stop at 2⁻⁶⁴, which is
+	/// still far below any fraction a percentile is asked for with.
+	/// </summary>
+	private static T UnitRoundOff { get; } = FindUnitRoundOff();
+
+	private static T FindUnitRoundOff()
+	{
+		T two = T.CreateChecked(2);
+		T unit = T.One;
+
+		for (int halvings = 0; halvings < 64 && T.One + (unit / two) != T.One; halvings++)
+		{
+			unit /= two;
+		}
+
+		return unit / two;
+	}
 
 	private void AddSquare(T square)
 	{
