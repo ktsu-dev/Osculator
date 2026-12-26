@@ -229,7 +229,7 @@ public sealed class RegisteredPanelsTests : IDisposable
 		return [.. registry.All];
 	}
 
-	/// <summary>Counts the requests that reach it and answers each with a server error.</summary>
+	/// <summary>Counts the requests that reach it and fails each as an unreachable network would.</summary>
 	private sealed class RefusingHandler : HttpMessageHandler
 	{
 		public int Requests { get; private set; }
@@ -237,7 +237,7 @@ public sealed class RegisteredPanelsTests : IDisposable
 		protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
 		{
 			Requests++;
-			return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError));
+			throw new HttpRequestException("The test suite must not reach the network.");
 		}
 	}
 }
