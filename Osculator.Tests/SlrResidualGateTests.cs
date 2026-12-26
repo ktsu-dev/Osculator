@@ -259,7 +259,7 @@ public sealed class SlrResidualGateTests
 	public async System.Threading.Tasks.Task TheLageos1GateRunsAgainstTheLiveArchives()
 	{
 		string? dayText = Environment.GetEnvironmentVariable("OSCULATOR_LIVE_DAY");
-		string? user = Environment.GetEnvironmentVariable("OSCULATOR_SPACETRACK_USER");
+		string? user = RegisteredPanelsTests.SpaceTrackUserAtStart;
 
 		if (string.IsNullOrEmpty(dayText) || string.IsNullOrEmpty(user))
 		{
