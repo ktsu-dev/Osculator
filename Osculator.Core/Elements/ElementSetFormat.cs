@@ -13,7 +13,10 @@ namespace ktsu.Osculator.Core.Elements;
 /// </remarks>
 public enum ElementSetFormat
 {
-	/// <summary>The fixed-column two-line element format.</summary>
+	/// <summary>
+	/// The fixed-column two-line element format, or OMM JSON that carries only its digits, such as
+	/// a set converted from two lines.
+	/// </summary>
 	Tle,
 
 	/// <summary>CCSDS Orbit Mean-Elements Message, as CelesTrak distributes it in JSON.</summary>

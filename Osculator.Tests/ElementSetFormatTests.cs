@@ -2,7 +2,9 @@
 
 namespace ktsu.Osculator.Tests;
 
+using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using ktsu.Osculator.Core.Elements;
 using ktsu.Osculator.Core.Propagation;
@@ -40,6 +42,65 @@ public sealed class ElementSetFormatTests
 	{
 		Assert.AreEqual(ElementSetFormat.Omm, OmmJson.Read(IssOmm)[0].Format);
 		Assert.AreEqual(ElementSetFormat.Omm, OmmJson.Read($"[{IssOmm}]")[0].Format);
+	}
+
+	/// <summary>
+	/// The same ISS set as OMM JSON converted from its two lines, as Space-Track's history serves
+	/// it: seven-decimal eccentricity and a five-digit drag term, with no TLE lines beside it.
+	/// </summary>
+	private const string IssOmmFromTle = """
+		{"OBJECT_NAME":"ISS (ZARYA)","OBJECT_ID":"1998-067A","EPOCH":"2026-09-15T21:14:23.428032",
+		"MEAN_MOTION":"15.49128922","ECCENTRICITY":"0.00049230","INCLINATION":"51.6310",
+		"RA_OF_ASC_NODE":"211.2092","ARG_OF_PERICENTER":"144.3133","MEAN_ANOMALY":"215.8185",
+		"NORAD_CAT_ID":"25544","ELEMENT_SET_NO":"999","REV_AT_EPOCH":"58581",
+		"BSTAR":"0.0001217200","MEAN_MOTION_DOT":"0.00006292","MEAN_MOTION_DDOT":"0.0000000000000"}
+		""";
+
+	[TestMethod]
+	public void TheJsonReaderRecordsTle_ForARecordWithOnlyTwoLinePrecision()
+	{
+		Assert.AreEqual(ElementSetFormat.Tle, OmmJson.Read(IssOmmFromTle)[0].Format);
+	}
+
+	[TestMethod]
+	public void TheJsonReaderRecordsTle_ForEverySpaceTrackHistoryRecord()
+	{
+		// Space-Track's records carry the TLE lines they were converted from.
+		string history = File.ReadAllText(Path.Join(AppContext.BaseDirectory, "Data", "SpaceTrack", "gp_history_25544.json"));
+		IReadOnlyList<ElementSet> sets = OmmJson.Read(history);
+
+		Assert.IsNotEmpty(sets);
+		Assert.IsTrue(sets.All(set => set.Format == ElementSetFormat.Tle));
+	}
+
+	[TestMethod]
+	public void TheJsonReaderRecordsTle_WhenTheRecordCarriesItsTleLines()
+	{
+		// The lines settle it even when the digits alone would not: this drag term has eight.
+		string withLines = IssOmm.Replace("}", ",\"TLE_LINE1\":\"" + IssLine1 + "\",\"TLE_LINE2\":\"" + IssLine2 + "\"}", StringComparison.Ordinal);
+
+		Assert.AreEqual(ElementSetFormat.Tle, OmmJson.Read(withLines)[0].Format);
+	}
+
+	[TestMethod]
+	public void TheJsonReaderRecordsOmm_WhenOnlyOneFieldHasTwoLinePrecision()
+	{
+		// A whole number of 1e-7 steps in eccentricity, but an eight-digit drag term.
+		string eccentricityOnly = IssOmm.Replace("0.00049233", "0.0004923", StringComparison.Ordinal);
+
+		Assert.AreEqual(ElementSetFormat.Omm, OmmJson.Read(eccentricityOnly)[0].Format);
+	}
+
+	[TestMethod]
+	public void TheCommittedCelesTrakSnapshotsRecordOmm()
+	{
+		foreach (string snapshot in Directory.EnumerateFiles(Path.Join(AppContext.BaseDirectory, "Data", "iss-snapshots"), "*.json", SearchOption.AllDirectories))
+		{
+			foreach (ElementSet set in OmmJson.Read(File.ReadAllText(snapshot)))
+			{
+				Assert.AreEqual(ElementSetFormat.Omm, set.Format, snapshot);
+			}
+		}
 	}
 
 	[TestMethod]

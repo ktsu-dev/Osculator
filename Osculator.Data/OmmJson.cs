@@ -15,11 +15,13 @@ using ktsu.Osculator.Core.Time;
 /// distribute.
 /// </summary>
 /// <remarks>
-/// The JSON form carries <em>more</em> precision than the fixed-column two-line element format for
-/// some fields: it is generated from the originating values rather than by re-reading the text, so
-/// eccentricity gains a decimal and the drag term gains three significant digits. Mean motion and
-/// its first derivative are identical in both. Anything computing the data error term therefore has
-/// to know which representation it read. See <see cref="ElementFieldQuantization"/>.
+/// The JSON form usually carries <em>more</em> precision than the fixed-column two-line element
+/// format for some fields: it is generated from the originating values rather than by re-reading the
+/// text, so eccentricity gains a decimal and the drag term gains three significant digits. Mean
+/// motion and its first derivative are identical in both. Anything computing the data error term
+/// therefore has to know which representation it read. See <see cref="ElementFieldQuantization"/>.
+/// Not every record has that precision, though, so each record's format is decided from what it
+/// carries; see <see cref="FormatOf"/>.
 /// </remarks>
 public static class OmmJson
 {
@@ -113,8 +115,70 @@ public static class OmmJson
 			MeanMotionDdot = record.MeanMotionDdot,
 			RevolutionAtEpoch = record.RevAtEpoch,
 			ElementSetNumber = record.ElementSetNo,
-			Format = ElementSetFormat.Omm,
+			Format = FormatOf(record),
 		};
+	}
+
+	/// <summary>
+	/// Decides which precision a record carries, from the record rather than from the container.
+	/// </summary>
+	/// <param name="record">The record.</param>
+	/// <returns><see cref="ElementSetFormat.Tle"/> when the record only carries two-line precision,
+	/// otherwise <see cref="ElementSetFormat.Omm"/>.</returns>
+	/// <remarks>
+	/// <para>
+	/// OMM JSON is not always generated from the originating values. Space-Track's history serves
+	/// sets that were converted from two-line elements, and <see cref="OmmJsonWriter"/> writes an
+	/// element set read from two lines with the digits it had. Tagging those <see cref="ElementSetFormat.Omm"/>
+	/// would perturb them by a tenth of their real eccentricity step and a thousandth of their drag
+	/// step, understating the data term, where a wrong guess must overstate it (#191).
+	/// </para>
+	/// <para>
+	/// A record is two-line precision when it carries <c>TLE_LINE1</c> and <c>TLE_LINE2</c>, as
+	/// Space-Track's do, or when its eccentricity is a whole number of 1e-7 steps and its drag term
+	/// has no more than five significant digits. An OMM-native record that happens to round to both
+	/// is read as two-line precision, which overstates its data term and is therefore the safe error.
+	/// </para>
+	/// </remarks>
+	private static ElementSetFormat FormatOf(OmmRecord record)
+	{
+		bool carriesTleLines = !string.IsNullOrWhiteSpace(record.TleLine1) && !string.IsNullOrWhiteSpace(record.TleLine2);
+
+		return carriesTleLines || (HasTleEccentricityDigits(record.Eccentricity) && HasTleDragDigits(record.BStar))
+			? ElementSetFormat.Tle
+			: ElementSetFormat.Omm;
+	}
+
+	/// <summary>
+	/// How far from a two-line value, as a fraction of the last two-line digit, a number may sit and
+	/// still count as one. It absorbs the round-off of a value computed rather than read, such as
+	/// <see cref="TleParser"/>'s drag term, which is its mantissa times a power of ten; an OMM-native
+	/// value differs from the nearest two-line value by at least a tenth of a digit.
+	/// </summary>
+	private const double TleDigitTolerance = 1e-6;
+
+	/// <summary>Whether an eccentricity is a whole number of the two-line format's 1e-7 steps.</summary>
+	/// <param name="eccentricity">The eccentricity as read.</param>
+	/// <returns>True when seven decimals spell it.</returns>
+	private static bool HasTleEccentricityDigits(double eccentricity)
+	{
+		double steps = eccentricity * 1e7;
+		return Math.Abs(steps - Math.Round(steps)) <= TleDigitTolerance;
+	}
+
+	/// <summary>Whether a drag term has no more significant digits than the two-line format's five.</summary>
+	/// <param name="bStar">The drag term as read.</param>
+	/// <returns>True when five significant digits spell it.</returns>
+	private static bool HasTleDragDigits(double bStar)
+	{
+		if (bStar == 0.0 || !double.IsFinite(bStar))
+		{
+			return bStar == 0.0;
+		}
+
+		double lastDigit = Math.Pow(10.0, Math.Floor(Math.Log10(Math.Abs(bStar))) - 4.0);
+		double digits = bStar / lastDigit;
+		return Math.Abs(digits - Math.Round(digits)) <= TleDigitTolerance;
 	}
 
 	/// <summary>
@@ -190,5 +254,7 @@ public static class OmmJson
 		[JsonPropertyName("MEAN_MOTION_DDOT")] public double MeanMotionDdot { get; set; }
 		[JsonPropertyName("REV_AT_EPOCH")] public int RevAtEpoch { get; set; }
 		[JsonPropertyName("ELEMENT_SET_NO")] public int ElementSetNo { get; set; }
+		[JsonPropertyName("TLE_LINE1")] public string? TleLine1 { get; set; }
+		[JsonPropertyName("TLE_LINE2")] public string? TleLine2 { get; set; }
 	}
 }
