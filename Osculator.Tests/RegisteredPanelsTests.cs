@@ -6,7 +6,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Numerics;
+using System.Threading;
+using System.Threading.Tasks;
 using Hexa.NET.ImGui;
 using ktsu.ImGui.App.Testing;
 using ktsu.Osculator.App.Panels;
@@ -46,7 +49,20 @@ public sealed class RegisteredPanelsTests : IDisposable
 		typeof(TimeInspectorWindow),
 	];
 
+	/// <summary>The satellite catalogue the suite is given: CelesTrak's header and the ISS row.</summary>
+	private const string SeededSatcat = """
+		OBJECT_NAME,OBJECT_ID,NORAD_CAT_ID,OBJECT_TYPE,OPS_STATUS_CODE,OWNER,LAUNCH_DATE,LAUNCH_SITE,DECAY_DATE,PERIOD,INCLINATION,APOGEE,PERIGEE,RCS,DATA_STATUS_CODE,ORBIT_CENTER,ORBIT_TYPE
+		ISS (ZARYA),1998-067A,25544,PAY,+,ISS,1998-11-20,TYMSC,,92.82,51.63,424,416,399.0524,,EA,ORB
+
+		""";
+
 	private static bool seeded;
+
+	/// <summary>
+	/// Gets the Space-Track account the test run was started with, before the shell's copy of it was
+	/// cleared. Only tests that mean to reach Space-Track read it.
+	/// </summary>
+	internal static string? SpaceTrackUserAtStart { get; private set; }
 
 	private AppShell? shell;
 	private ImGuiAppHarness? harness;
@@ -59,6 +75,12 @@ public sealed class RegisteredPanelsTests : IDisposable
 	public static void KeepTheCatalogueOffline(TestContext context)
 	{
 		_ = context;
+
+		// A configured Space-Track account would have the shell log in and download the whole gp
+		// catalogue, spending the account's rate limit (#178). The live LAGEOS-1 gate, which asks
+		// for the account on purpose, reads the value the run started with.
+		SpaceTrackUserAtStart = Environment.GetEnvironmentVariable(CataloguePanel.SpaceTrackUserVariable);
+		Environment.SetEnvironmentVariable(CataloguePanel.SpaceTrackUserVariable, null);
 
 		string root = Path.Join(Path.GetTempPath(), "osculator-tests-" + Guid.NewGuid().ToString("N"));
 		Directory.CreateDirectory(root);
@@ -78,6 +100,10 @@ public sealed class RegisteredPanelsTests : IDisposable
 		{
 			cache.Write($"GROUP={group}&FORMAT=json", "[]");
 		}
+
+		// The loader reads the satellite catalogue after the element sets, and an empty cache would
+		// download all of satcat.csv on every run (#178).
+		cache.Write(SatcatClient.CacheKey, SeededSatcat);
 		seeded = true;
 	}
 
@@ -170,11 +196,48 @@ public sealed class RegisteredPanelsTests : IDisposable
 		Assert.AreEqual(25544, selected.NoradCatalogId);
 	}
 
+	/// <summary>
+	/// The seed covers the satellite catalogue, so loading it asks CelesTrak nothing, and no
+	/// Space-Track account is left named for the shell to log in with (#178).
+	/// </summary>
+	/// <returns>A task that completes when the catalogue has been read.</returns>
+	[TestMethod]
+	public async Task TheSeededCacheServesTheSatelliteCatalogueWithoutARequest()
+	{
+		if (!seeded)
+		{
+			Assert.Inconclusive("The catalogue could not be kept offline on this platform.");
+		}
+
+		using RefusingHandler handler = new();
+		using HttpClient http = new(handler);
+		string directory = Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Osculator", "celestrak");
+		SatcatClient satcat = new(http, new ResponseCache(directory, TimeSpan.FromHours(2), TimeProvider.System));
+
+		IReadOnlyList<SatcatRecord> records = await satcat.GetCatalogueAsync(CancellationToken.None).ConfigureAwait(false);
+
+		Assert.AreEqual(0, handler.Requests, "Loading the satellite catalogue reached the network.");
+		Assert.AreEqual(SatcatObjectType.Payload, records.Single(record => record.NoradCatalogId == 25544).ObjectType);
+		Assert.IsNull(Environment.GetEnvironmentVariable(CataloguePanel.SpaceTrackUserVariable));
+	}
+
 	private static List<Panel> RegisteredPanels()
 	{
 		using BackgroundWork work = new(_ => throw new InvalidOperationException("No work runs here."));
 		PanelRegistry registry = new(work);
 		Panels.Register(registry);
 		return [.. registry.All];
+	}
+
+	/// <summary>Counts the requests that reach it and fails each as an unreachable network would.</summary>
+	private sealed class RefusingHandler : HttpMessageHandler
+	{
+		public int Requests { get; private set; }
+
+		protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+		{
+			Requests++;
+			throw new HttpRequestException("The test suite must not reach the network.");
+		}
 	}
 }

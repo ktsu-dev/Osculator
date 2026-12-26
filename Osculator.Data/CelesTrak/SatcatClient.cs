@@ -32,7 +32,8 @@ public sealed class SatcatClient(HttpClient http, ResponseCache cache)
 	/// <summary>The whole catalogue, one row per object ever catalogued.</summary>
 	public const string SatcatEndpoint = "https://celestrak.org/pub/satcat.csv";
 
-	private const string CacheKey = "celestrak/satcat.csv";
+	/// <summary>The key the catalogue is cached under, which the test suite seeds to stay offline.</summary>
+	internal const string CacheKey = "celestrak/satcat.csv";
 
 	/// <summary>
 	/// Gets the satellite catalogue, from the cache when it is fresh enough.
