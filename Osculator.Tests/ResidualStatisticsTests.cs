@@ -103,6 +103,65 @@ public sealed class ResidualStatisticsTests
 		Assert.AreEqual(0.100, stats.Maximum(), 1e-15);
 	}
 
+	/// <summary>
+	/// Every whole-percent fraction picks the same nearest rank in all four storage types (#133).
+	/// </summary>
+	/// <remarks>
+	/// In a binary type, <c>0.07 × 100</c> is <c>7.000000000000001</c>, whose ceiling is 8, while
+	/// <see langword="decimal"/> and <c>PreciseNumber</c> hold the product exactly and take rank 7. A
+	/// change of rank is a change of sample, not round-off, so a cross-type comparison of percentiles
+	/// would count it as arithmetic error. The expected rank here is computed in integers.
+	/// </remarks>
+	[TestMethod]
+	public void WholePercentPercentilesPickTheSameRankInEveryStorageType()
+	{
+		foreach (int n in new[] { 50, 100, 200 })
+		{
+			AssertWholePercentRanks(FloatStorageMath.Instance, n, "float");
+			AssertWholePercentRanks(DoubleStorageMath.Instance, n, "double");
+			AssertWholePercentRanks(DecimalStorageMath.Instance, n, "decimal");
+			AssertWholePercentRanks(PreciseStorageMath.Instance, n, "PreciseNumber");
+		}
+	}
+
+	/// <summary>The cases the issue measured in <see langword="double"/>, stated outright.</summary>
+	[TestMethod]
+	public void BinaryFractionsJustAboveAWholeRankDoNotSkipToTheNextSample()
+	{
+		ResidualStatistics<double> stats = new(DoubleStorageMath.Instance);
+
+		for (int m = 1; m <= 100; m++)
+		{
+			stats.Add(m);
+		}
+
+		Assert.AreEqual(7.0, stats.Percentile(0.07), "0.07 × 100 is 7.000000000000001 in double: still rank 7.");
+		Assert.AreEqual(14.0, stats.Percentile(0.14));
+		Assert.AreEqual(28.0, stats.Percentile(0.28));
+		Assert.AreEqual(55.0, stats.Percentile(0.55));
+	}
+
+	private static void AssertWholePercentRanks<T>(IStorageMath<T> math, int n, string name)
+		where T : struct, System.Numerics.INumber<T>
+	{
+		ResidualStatistics<T> stats = new(math);
+
+		// Out of order, so the percentile has to sort. Residual m is m km, so the value read is its rank.
+		for (int m = n; m >= 1; m--)
+		{
+			stats.Add(T.CreateChecked(m));
+		}
+
+		for (int percent = 1; percent <= 99; percent++)
+		{
+			int expected = ((percent * n) + 99) / 100;
+			T fraction = T.CreateChecked(percent) / T.CreateChecked(100);
+			double actual = double.CreateChecked(stats.Percentile(fraction));
+
+			Assert.AreEqual(expected, actual, 1e-6, $"{name}, n = {n}, {percent}%: rank {actual} instead of {expected}.");
+		}
+	}
+
 	[TestMethod]
 	public void APercentileOutsideZeroToOneIsRefused()
 	{
