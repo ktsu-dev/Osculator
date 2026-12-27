@@ -63,7 +63,8 @@ public sealed class Cowell<T>
 	/// <exception cref="ArithmeticException">
 	/// The step fell below <see cref="CowellTolerance.MinimumStepSeconds"/>, or the step count passed
 	/// <see cref="CowellTolerance.MaximumSteps"/>. A tolerance tighter than the storage type's own
-	/// resolution does this, and is refused rather than allowed to spin.
+	/// resolution does this, and is refused rather than allowed to spin. Also thrown, at once, when a
+	/// step produces a non-finite value, naming the time it started from.
 	/// </exception>
 	public CowellResult<T> Propagate(CartesianState<T> initial, T durationSeconds, CowellTolerance tolerance)
 	{
@@ -100,6 +101,16 @@ public sealed class Cowell<T>
 			DormandPrince87Step<T> result = pair.Step(force, elapsed, state, h);
 			double errorRatio = ErrorRatio(state, result, tolerance);
 			double hTaken = double.CreateChecked(h);
+
+			// A non-finite value anywhere in the step's state or error estimate makes the ratio NaN or
+			// infinite. NaN fails every comparison below: the step is not accepted, the growth and the
+			// next step are NaN, and NaN is never under the floor, so the loop would spin to the step
+			// limit and then blame the step count.
+			if (!double.IsFinite(errorRatio))
+			{
+				throw new ArithmeticException(
+					$"The step from t = {double.CreateChecked(elapsed):G6} s produced a non-finite value (error ratio {errorRatio}). The force model returned a non-finite acceleration, or the state it was given was not finite.");
+			}
 
 			if (errorRatio <= 1.0)
 			{

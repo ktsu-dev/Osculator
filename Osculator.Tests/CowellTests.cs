@@ -187,6 +187,40 @@ public sealed class CowellTests
 	}
 
 	[TestMethod]
+	public void ANonFiniteForce_IsRefusedAtOnce_NamingTheTime()
+	{
+		// A NaN error ratio passes every comparison the controller makes: it is not accepted, the
+		// growth and the next step are NaN, and NaN is not below the floor. It used to spin through
+		// all 1,000,000 steps and then blame the step count (#186).
+		IStorageMath<double> math = DoubleStorageMath.Instance;
+		CountingForce force = new(new TwoBody<double>(Mu, math), poisonAfterSeconds: 300.0);
+		Cowell<double> cowell = new(force, math);
+
+		ArithmeticException refused = Assert.ThrowsExactly<ArithmeticException>(() =>
+			cowell.Propagate(new(7000.0, 0.0, 0.0, 0.0, 4.6875, 5.90625), 5400.0, CowellTolerance.Default));
+
+		Console.WriteLine($"{force.Evaluations} force evaluations: {refused.Message}");
+		StringAssert.Contains(refused.Message, "non-finite");
+		Assert.IsLessThan(13 * 20, force.Evaluations, "A non-finite step has to be refused within a few steps, not after the step limit.");
+	}
+
+	[TestMethod]
+	public void AStateTheForceModelCannotEvaluate_IsRefusedOnTheFirstStep()
+	{
+		// Two-body from the origin divides by a zero radius on the first evaluation.
+		IStorageMath<double> math = DoubleStorageMath.Instance;
+		CountingForce force = new(new TwoBody<double>(Mu, math), poisonAfterSeconds: double.PositiveInfinity);
+		Cowell<double> cowell = new(force, math);
+
+		ArithmeticException refused = Assert.ThrowsExactly<ArithmeticException>(() =>
+			cowell.Propagate(new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 5400.0, CowellTolerance.Default));
+
+		StringAssert.Contains(refused.Message, "non-finite");
+		StringAssert.Contains(refused.Message, "0 s");
+		Assert.AreEqual(13, force.Evaluations, "The first step's error ratio is already NaN.");
+	}
+
+	[TestMethod]
 	public void TheEarthsGravitationalParameter_IsTheLiteral_InEveryStorageType()
 	{
 		Assert.AreEqual(398600.4418m, TwoBody<decimal>.EarthGravitationalParameter);
@@ -218,4 +252,17 @@ public sealed class CowellTests
 	}
 
 	private static double Square(double value) => value * value;
+
+	private sealed class CountingForce(IForceModel<double> inner, double poisonAfterSeconds) : IForceModel<double>
+	{
+		public int Evaluations { get; private set; }
+
+		public CartesianAcceleration<double> Acceleration(double secondsSinceEpoch, CartesianState<double> state)
+		{
+			Evaluations++;
+			return secondsSinceEpoch >= poisonAfterSeconds
+				? new CartesianAcceleration<double>(double.NaN, 0.0, 0.0)
+				: inner.Acceleration(secondsSinceEpoch, state);
+		}
+	}
 }
